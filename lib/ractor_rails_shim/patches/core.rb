@@ -155,6 +155,21 @@ module RactorRailsShim
       value
     end
 
+    # Rebuild the shareable DependencyTracker snapshot after a
+    # register_tracker/remove_tracker call (ActionView patch; boot-time
+    # only). No-op when the tracker table is absent.
+    def _resnapshot_dependency_trackers!
+      dt = ::ActionView::DependencyTracker
+      raw = dt.instance_variable_defined?(:@trackers) ? dt.instance_variable_get(:@trackers) : nil
+      return unless raw
+      snapshot = begin
+        Ractor.make_shareable(raw.each_pair.to_h.freeze)
+      rescue StandardError
+        nil
+      end
+      _reassign_shareable_const(:ACTION_VIEW_DEPENDENCY_TRACKERS, snapshot) if snapshot
+    end
+
     SUPPORTED_RUBY = RactorRailsShim::Version::SUPPORTED_RUBY
     SUPPORTED_RAILS = "8.1"
 

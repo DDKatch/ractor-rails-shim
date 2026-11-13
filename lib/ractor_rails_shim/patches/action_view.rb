@@ -783,5 +783,98 @@ module RactorRailsShim
         end
       end
     end
+
+    # Patch ActionView::Digestor.digest. The double-checked-locking idiom reads
+    # the @@digest_mutex class variable — a Ruby-level class-variable read that
+    # a non-main Ractor cannot perform ("can not access class variables from
+    # non-main Ractors"). Reached from workers once `perform_caching` resolves
+    # worker-side (the `config` fallback fix): the `cache` view helper takes
+    # the digest path (cache_fragment_name -> digest_path_from_template ->
+    # Digestor.digest). The mutex only guards the per-lookup_context
+    # digest_cache write; each Ractor's digest_cache is already ractor-local
+    # (see _install_lookup_context_patch), so a per-Ractor Mutex (lazily
+    # created in IES storage) reproduces the semantics exactly. The rest of
+    # the body mirrors digestor.rb verbatim (tree/TemplatePath resolve in the
+    # singleton; logger goes through the patched ActionView::Base.logger).
+    def _install_digestor_patch
+      return if @digestor_patched
+      @digestor_patched = true
+      _register_patch :action_view_digestor, "8.1"
+      return unless defined?(::ActionView::Digestor)
+      ::ActionView::Digestor.singleton_class.module_eval <<-RUBY, __FILE__, __LINE__ + 1
+        def digest(name:, format: nil, finder:, dependencies: nil)
+          if dependencies.nil? || dependencies.empty?
+            cache_key = "\#{name}.\#{format}"
+          else
+            dependencies_suffix = dependencies.flatten.tap(&:compact!).join(".")
+            cache_key = "\#{name}.\#{format}.\#{dependencies_suffix}"
+          end
+
+          # Per-Ractor replacement for the @@digest_mutex class variable.
+          lock = (RactorRailsShim.storage[:ractor_rails_shim_digest_mutex] ||= Mutex.new)
+
+          # this is a correctly done double-checked locking idiom
+          # (Concurrent::Map's lookups have volatile semantics)
+          finder.digest_cache[cache_key] || lock.synchronize do
+            finder.digest_cache.fetch(cache_key) do # re-check under lock
+              path = ::ActionView::TemplatePath.parse(name)
+              root = tree(path.to_s, finder, path.partial?)
+              dependencies.each do |injected_dep|
+                root.children << ::ActionView::Digestor::Injected.new(injected_dep, nil, nil)
+              end if dependencies
+              finder.digest_cache[cache_key] = root.digest(finder)
+            end
+          end
+        end
+      RUBY
+    end
+
+    # Patch ActionView::DependencyTracker. Its @trackers registry is a
+    # Concurrent::Map (unshareable Mutex inside) stored as a MODULE ivar —
+    # a worker reading `@trackers` raises "can not get unshareable values
+    # from instance variables of classes/modules". Reached from workers via
+    # the digest path (Digestor.tree -> DependencyTracker.find_dependencies).
+    # The map is written only during boot (register_tracker), so at install
+    # time we snapshot it into the shareable constant
+    # ACTION_VIEW_DEPENDENCY_TRACKERS (handler -> tracker class or the
+    # arity-wrapping lambda; both shareable — Modules are, and the lambda's
+    # self is the DependencyTracker module). find_dependencies reads the
+    # snapshot; register_tracker/remove_tracker keep @trackers in sync and
+    # re-snapshot so late boot registrations are not lost.
+    def _install_dependency_tracker_patch
+      return if @dependency_tracker_patched
+      @dependency_tracker_patched = true
+      _register_patch :action_view_dependency_tracker, "8.1"
+      return unless defined?(::ActionView::DependencyTracker)
+      return unless RactorRailsShim.respond_to?(:_reassign_shareable_const, true)
+      dt = ::ActionView::DependencyTracker
+      raw = dt.instance_variable_defined?(:@trackers) ? dt.instance_variable_get(:@trackers) : nil
+      return unless raw
+      RactorRailsShim.__send__(:_reassign_shareable_const, :ACTION_VIEW_DEPENDENCY_TRACKERS,
+        Ractor.make_shareable(raw.each_pair.to_h.freeze))
+      dt.singleton_class.module_eval <<-RUBY, __FILE__, __LINE__ + 1
+        def find_dependencies(name, template, view_paths = nil)
+          tracker = RactorRailsShim::ACTION_VIEW_DEPENDENCY_TRACKERS[template.handler]
+          return [] unless tracker
+          tracker.call(name, template, view_paths)
+        end
+
+        def register_tracker(extension, tracker)
+          handler = ::ActionView::Template.handler_for_extension(extension)
+          value = if tracker.respond_to?(:supports_view_paths?)
+            tracker
+          else
+            lambda { |name, template, _| tracker.call(name, template) }
+          end
+          @trackers[handler] = value
+          RactorRailsShim._resnapshot_dependency_trackers!
+        end
+
+        def remove_tracker(handler)
+          @trackers.delete(handler)
+          RactorRailsShim._resnapshot_dependency_trackers!
+        end
+      RUBY
+    end
   end
 end

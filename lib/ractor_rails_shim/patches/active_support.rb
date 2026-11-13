@@ -861,5 +861,27 @@ module RactorRailsShim
         RactorRailsShim.const_set(:JSON_ENCODER_CLASS, ::ActiveSupport::JSON::Encoding::JSONGemEncoder)
       end
     end
+
+    # Register ActiveSupport::TimeZone's offset-format constants as
+    # shareable. UTC_OFFSET_WITHOUT_COLON is `UTC_OFFSET_WITH_COLON.tr(":",
+    # "")` — a FRESH unfrozen String (and UTC_OFFSET_WITH_COLON itself is an
+    # unfrozen literal) — so a worker reading the constant raises
+    # "can not access non-shareable objects in constant
+    # ActiveSupport::TimeZone::UTC_OFFSET_WITHOUT_COLON". Reached from
+    # workers via TimeWithZone#formatted_offset(colon: false) during
+    # fragment/template rendering (TimeWithZone#to_s). The constants are
+    # read-only format templates, so deep-freezing them in main is
+    # semantics-preserving. Registered via the shareable_constants registry
+    # (frozen by the constant freezers after patch dispatch), same as the
+    # LogSubscriber color/param constants in patches/base_logger.rb.
+    def _install_time_zone_offset_patch
+      return if @time_zone_offset_patched
+      @time_zone_offset_patched = true
+      _register_patch :time_zone_offset_constants, "8.1"
+      %w[
+        ActiveSupport::TimeZone::UTC_OFFSET_WITH_COLON
+        ActiveSupport::TimeZone::UTC_OFFSET_WITHOUT_COLON
+      ].each { |path| RactorRailsShim.shareable_constants << path }
+    end
   end
 end
