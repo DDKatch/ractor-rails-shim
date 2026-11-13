@@ -186,6 +186,102 @@ module RactorRailsShim
       RUBY
     end
 
+    # Re-run ActiveRecord's per-request QUERY CACHE hook in worker Ractors.
+    # The nil-safe run_callbacks patch above skips every
+    # ActiveSupport::Executor callback chain in workers (the __callbacks
+    # class_attribute holds frozen, self-capturing Procs and falls back to
+    # nil — see its comment). Skipping is deliberate for the boot-shaped
+    # hooks on that chain (CurrentAttributes reset, ExecutionContext
+    # push/pop — per-context state starts empty in a fresh worker). But
+    # ActiveRecord::QueryCache::ExecutorHooks is registered on the SAME
+    # chain (ExecutionWrapper.register_hook): stock main enables the pool
+    # query caches at request start (ExecutorHooks.run) and disables +
+    # clears them at request end (ExecutorHooks.complete(pools)). With the
+    # chain skipped, worker requests re-execute every repeated identical
+    # SELECT inside the request — measured live (kino :ractor, /posts cold,
+    # 2026-11-14): the worker Completed line reported
+    # "(27 queries, 0 cached)" where stock main reported
+    # "(27 queries, 6 cached)" for the same truncated-store request (the 6
+    # = 4 identical users lookups + 2 duplicate categories lookups the
+    # query cache serves in main).
+    #
+    # So run THAT hook directly around each request in workers. Main keeps
+    # the real chain (Ractor.main? is true) so the hook still runs exactly
+    # once per request there. The pools list returned by run is parked in
+    # IsolatedExecutionState (per-thread; run!/complete! for a given
+    # request execute in the same thread) and handed to complete — mirroring
+    # the stock RunHook/CompleteHook wiring (hook.run's value feeds
+    # hook.complete). Like the stock hook_state, the parked entry is NOT
+    # deleted at complete (a nested/extra complete re-disables + re-clears;
+    # the next run! overwrites it). Failures are warned and swallowed — a
+    # query-cache plumbing error must never 500 a request.
+    def _install_ar_query_cache_patch
+      return if @ar_query_cache_patched
+      @ar_query_cache_patched = true
+      _register_patch :ar_query_cache, "8.1"
+      # ActiveSupport::Executor may not be loaded yet at install time (the
+      # shim installs before the framework boots). Requiring it is safe —
+      # pure activesupport, a declared dependency — and makes the wrap
+      # deterministic instead of needing a load hook.
+      require "active_support/executor" unless defined?(::ActiveSupport::Executor)
+      return unless defined?(::ActiveSupport::Executor)
+      # ActiveRecord loads AFTER the shim install (the install runs pre-boot),
+      # so apply now if its QueryCache is already defined, otherwise hook AR's
+      # load. Never force a `require "active_record"` here — that would
+      # double-load AR under `bundle exec` (see _install_activerecord_scope_patch).
+      if defined?(::ActiveRecord::QueryCache::ExecutorHooks)
+        _apply_ar_query_cache_patch
+      else
+        ActiveSupport.on_load(:active_record) do
+          RactorRailsShim.__send__(:_apply_ar_query_cache_patch)
+        end
+      end
+    end
+
+    # The actual wrap of ActiveSupport::Executor#run!/complete! — split from
+    # the installer because ActiveRecord (providing QueryCache::ExecutorHooks)
+    # usually loads after the install-time call. Invoked immediately when AR
+    # is already loaded, else from the ActiveSupport.on_load(:active_record)
+    # hook. Idempotent: the done-flag guards the installer; the aliases guard
+    # re-application.
+    def _apply_ar_query_cache_patch
+      return unless defined?(::ActiveSupport::Executor)
+      return unless defined?(::ActiveRecord::QueryCache::ExecutorHooks)
+      return if ActiveSupport::Executor.instance_method(:run_without_ar_query_cache!) rescue nil
+
+      key = :ractor_rails_shim_ar_query_cache_pools
+      key_str = key.inspect
+      ::ActiveSupport::Executor.class_eval <<-RUBY, __FILE__, __LINE__ + 1
+        def run_with_ar_query_cache!
+          unless ::Ractor.main?
+            begin
+              pools = ::ActiveRecord::QueryCache::ExecutorHooks.run
+              ::ActiveSupport::IsolatedExecutionState[#{key_str}] = pools if pools
+            rescue StandardError => e
+              warn "ractor-rails-shim: worker query-cache enable failed: \#{e.class}: \#{e.message}"
+            end
+          end
+          run_without_ar_query_cache!
+        end
+        alias_method :run_without_ar_query_cache!, :run!
+        alias_method :run!, :run_with_ar_query_cache!
+
+        def complete_with_ar_query_cache!
+          unless ::Ractor.main?
+            begin
+              pools = ::ActiveSupport::IsolatedExecutionState[#{key_str}]
+              ::ActiveRecord::QueryCache::ExecutorHooks.complete(pools) if pools.is_a?(Array)
+            rescue StandardError => e
+              warn "ractor-rails-shim: worker query-cache complete failed: \#{e.class}: \#{e.message}"
+            end
+          end
+          complete_without_ar_query_cache!
+        end
+        alias_method :complete_without_ar_query_cache!, :complete!
+        alias_method :complete!, :complete_with_ar_query_cache!
+      RUBY
+    end
+
     # Patch ActiveSupport::Notifications.notifier to not read the @notifier
     # class ivar from a worker Ractor. The original is `attr_accessor
     # :notifier` with `@notifier = Fanout.new` set at module load — a raw

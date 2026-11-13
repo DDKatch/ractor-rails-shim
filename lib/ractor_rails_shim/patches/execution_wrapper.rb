@@ -72,6 +72,17 @@ module RactorRailsShim
       # `notifier` is read by `instrumenter` (per-request via Rails::Rack::Logger).
       # (Method body lives in active_support.rb.)
       _install_notifications_notifier_patch
+
+      # Re-run ActiveRecord's per-request QUERY CACHE hook in workers. The
+      # nil-safe run_callbacks patch above skips every Executor callback
+      # chain worker-side (nil __callbacks); that chain also carries the
+      # QueryCache::ExecutorHooks run/complete pair, so worker requests
+      # re-executed every repeated identical SELECT (live kino measurement:
+      # "(27 queries, 0 cached)" where stock main reports
+      # "(27 queries, 6 cached)" for the same cold request). This restores
+      # just that hook — main keeps the real chain, so there is no
+      # double-run. (Method body lives in active_support.rb.)
+      _install_ar_query_cache_patch
     end
   end
 end
