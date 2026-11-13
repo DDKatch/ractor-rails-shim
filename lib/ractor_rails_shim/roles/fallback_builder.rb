@@ -394,8 +394,22 @@ module RactorRailsShim
     def self.rebuild_unfrozen_shareable(val)
       memo = {}
       fresh = _rebuild_copy(val, memo, 0)
-      replace_unshareable_procs.call(fresh)
-      replace_locks_and_concurrent_maps.call(fresh)
+      # Best-effort replacements: a failure here must NOT void the rebuild.
+      # The fresh copy can legitimately contain frozen containers holding
+      # ALREADY-SHAREABLE procs (e.g. the Deprecation behaviors lambda) —
+      # replace_unshareable_procs! flags them, then FrozenErrors trying to
+      # swap the proc inside the frozen Array. The final make_shareable is
+      # the authority: if it passes, the rebuilt value is correct as-is.
+      begin
+        replace_unshareable_procs.call(fresh)
+      rescue StandardError
+        nil
+      end
+      begin
+        replace_locks_and_concurrent_maps.call(fresh)
+      rescue StandardError
+        nil
+      end
       Ractor.make_shareable(fresh)
       fresh
     rescue StandardError
@@ -429,6 +443,15 @@ module RactorRailsShim
       raise RebuildAbort if depth > MAX_REBUILD_DEPTH
       return val if val.is_a?(Module) || val.is_a?(Symbol) ||
         val.is_a?(String) || val.is_a?(Numeric) || val.equal?(true) || val.equal?(false) || val.equal?(nil)
+      # Already-shareable subtrees pass through as SHARED references. build!
+      # runs as the last step of make_app_shareable! (step 15, after the app
+      # freeze), so values like `config[:cache_store]` (→ Rails.cache → the
+      # app graph's middleware @app chain) are frozen shareable by now.
+      # Copying them would walk the whole app graph through its @app cycles
+      # and blow MAX_REBUILD_DEPTH (RebuildAbort → the value falls back to
+      # nil and workers keep the empty default). Passing the subtree through
+      # keeps the reference AND ends the recursion.
+      return val if ::Ractor.shareable?(val)
       return memo[val.object_id] if memo.key?(val.object_id)
       return val if val.is_a?(Proc) # carried as-is; traversal replaces later
 
@@ -451,16 +474,71 @@ module RactorRailsShim
           val.dup
         end
       memo[val.object_id] = copy
-      copy.default_proc = val.default_proc if copy.is_a?(Hash) && val.default_proc
       val.instance_variables.each do |ivar|
         copy.instance_variable_set(ivar, _rebuild_copy(val.instance_variable_get(ivar), memo, depth + 1))
       end
+      carry_default_proc(copy, val)
       if copy.is_a?(Hash)
         val.each { |k, v| copy[_rebuild_copy(k, memo, depth + 1)] = _rebuild_copy(v, memo, depth + 1) }
       elsif copy.is_a?(Array)
         val.each { |v| copy << _rebuild_copy(v, memo, depth + 1) }
       end
       copy
+    end
+
+    # Carry `val`'s Hash default_proc into the rebuilt copy — or, when that
+    # can never be shareable, flatten the parent chain into the copy instead.
+    #
+    # Why not carry unconditionally? InheritableOptions#initialize installs a
+    # default_proc whose `self` is the options object itself
+    # (`super() { |h, k| @parent._get(k) }` — ordered_options.rb). A proc's
+    # self must be shareable for Ractor.make_shareable to pass, and the
+    # options object is what we are freezing — self-referential, so the
+    # attempt can NEVER succeed. Carrying that proc into the rebuilt copy
+    # defeats the final make_shareable and the whole rebuild returns nil:
+    # observed with ActionController::Base's `config` class_attribute (all
+    # three try_make_shareable attempts failed → workers fell back to the
+    # empty definition-time default → every worker config read resolved nil,
+    # e.g. the ActionController::LogSubscriber fragment-log guard read
+    # enable_fragment_cache_logging → nil and silently skipped).
+    #
+    # Rule: carry the default_proc only when it is already shareable.
+    # Otherwise, for OrderedOptions-family copies, flatten the @parent
+    # chain (root-first, so nearer ancestors shadow further ones and the
+    # copy's own entries — populated right after, in _rebuild_copy — win
+    # over everything): worker lookups keep resolving parent keys as a
+    # frozen snapshot, and missing keys resolve to nil instead of the
+    # proc's parent walk. Non-OrderedOptions hashes just drop the proc
+    # (missing-key reads return nil; same degradation spirit as the
+    # no-op-Procs replacement).
+    def self.carry_default_proc(copy, val)
+      proc = val.default_proc
+      return unless copy.is_a?(Hash) && proc
+      if ::Ractor.shareable?(proc)
+        copy.default_proc = proc
+      elsif defined?(ActiveSupport::OrderedOptions) && copy.is_a?(ActiveSupport::OrderedOptions)
+        flatten_options_parent_chain(copy)
+      end
+    rescue StandardError
+      nil
+    end
+
+    # Merge the @parent chain of a rebuilt OrderedOptions/InheritableOptions
+    # copy into the copy itself, root-first (so nearer ancestors shadow
+    # further ones; the copy's own entries are written after this and win).
+    # The @parent ivar must already be the REBUILT parent copy (carry_default_proc
+    # runs after the ivars loop). The chain terminates on the root's plain
+    # Hash `@parent = {}` sentinel or any non-Hash.
+    def self.flatten_options_parent_chain(copy)
+      chain = []
+      parent = copy.instance_variable_defined?(:@parent) ? copy.instance_variable_get(:@parent) : nil
+      while parent.is_a?(Hash)
+        chain << parent
+        parent = parent.instance_variable_defined?(:@parent) ? parent.instance_variable_get(:@parent) : nil
+      end
+      chain.reverse_each do |ancestor|
+        ancestor.each { |k, v| copy[k] = v }
+      end
     end
 
     # Return a fresh copy of a mutable default container (Hash/Array) so the
