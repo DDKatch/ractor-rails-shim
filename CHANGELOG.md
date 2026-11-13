@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — worker Ractors skipped ActiveRecord's per-request query cache
+
+The nil-safe `run_callbacks` patch skips every `ActiveSupport::Executor`
+callback chain in worker Ractors (the `__callbacks` class_attribute holds
+frozen, self-capturing Procs and falls back to nil — deliberate for the
+boot-shaped hooks like CurrentAttributes reset, whose per-context state starts
+empty in a fresh worker). But `ActiveRecord::QueryCache::ExecutorHooks` is
+registered on that same chain via `ExecutionWrapper.register_hook`: without
+it, worker requests re-executed every repeated identical SELECT inside a
+request. Live measurement (kino `:ractor`, `/posts` cold): the worker
+`Completed` line reported `(27 queries, 0 cached)` where stock main-mode Rails
+reports `(27 queries, 6 cached)` for the same truncated-store request — the 6
+being 4 identical `users` lookups + 2 duplicate `categories` lookups that the
+query cache serves in main.
+
+New patch `_install_ar_query_cache_patch` (called from
+`install_execution_wrapper`, registered as `:ar_query_cache`): wraps
+`ActiveSupport::Executor#run!`/`#complete!` to run
+`QueryCache::ExecutorHooks.run`/`.complete(pools)` directly in workers — main
+keeps the real chain (the hook still runs exactly once per request there).
+The pool list returned by `run` is parked in IsolatedExecutionState and handed
+to `complete`, mirroring the stock RunHook/CompleteHook wiring; the installer
+applies immediately when AR is already loaded, otherwise hooks
+`ActiveSupport.on_load(:active_record)` (never forcing a
+`require "active_record"`). Failures are warned and swallowed.
+
+Verified live: worker cold request now reports `(27 queries, 6 cached)`
+(stock-identical), warm `(4 queries, 0 cached)` (stock-identical), and the
+12 fragment-cache log lines from the previous fix are unchanged.
+
 ### Fixed — worker-side subscriber logging (kino :ractor worker request logs)
 
 Worker `Started GET ...` lines worked but `Completed 200 OK`, AR SQL lines,
