@@ -171,6 +171,7 @@ class FrameworkPatchDispatchSpec < Minitest::Spec
     _install_mime_negotiation_worker_patch
     _install_propshaft_patch
     _install_devise_url_helpers_patch
+    _install_event_reporter_patch
     _install_devise_authenticatable_patch
     _install_polymorphic_routes_patch
     _install_orm_adapter_patch
@@ -188,6 +189,7 @@ class FrameworkPatchDispatchSpec < Minitest::Spec
     _install_turbo_patch
     _install_secure_token_patch
     _install_async_http_patch
+    _install_base_logger_patch
     _install_faraday_patch
     _install_fast_jsonapi_patch
     _install_feelings_patch
