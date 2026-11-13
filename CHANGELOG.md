@@ -55,6 +55,68 @@ worker now emits `Started` + `Processing by` + `Post Load` SQL +
   lines even after the replay fix. They are registered via
   `shareable_constants` and frozen at prepare/make_app_shareable! time.
 
+### Fixed — worker `config` resolution + the fragment-cache/digest chain it gates
+
+Verifying fragment-cached routes from a kino `:ractor` worker exposed a stack
+of further gaps. The worker's `ActionController::Base.config` resolved to an
+EMPTY `InheritableOptions` (boot probe: `keys: 0`,
+`enable_fragment_cache_logging` → nil; main resolved the real 17-key config),
+because the real value failed every shareability attempt at fallback-build
+time (`could not make attribute #__class_attr_config shareable`, ~45 boot
+warnings) and workers fell back to the definition-time default. After the
+fix the worker resolves the real frozen snapshot (`keys: 17`,
+`enable_fragment_cache_logging` → true) and the boot is warning-free. A
+worker now logs `Read fragment views/...` / `Write fragment views/...` and
+serves warm `/posts` in ~25ms. Four root causes, all verified live:
+
+- **rebuild: self-capturing default_proc** (`roles/fallback_builder.rb`) —
+  `InheritableOptions#initialize` installs a default_proc whose `self` is the
+  options object itself (`super() { |h, k| @parent._get(k) }`); a proc's self
+  must be shareable, and the options object is what is being frozen —
+  self-referential, so `Ractor.make_shareable` can NEVER pass. The rebuild
+  path carried that proc into the rebuilt copy
+  (`copy.default_proc = val.default_proc`), voiding it. `carry_default_proc`
+  now carries a default_proc only when it is already shareable; otherwise, for
+  OrderedOptions-family copies, the `@parent` chain is flattened into the copy
+  (root-first: nearer ancestors shadow further ones, own entries win) so
+  worker lookups keep resolving parent keys as a frozen snapshot.
+- **rebuild: depth abort on already-shareable subtrees** — `config` values
+  reference the app graph (`config[:cache_store]` → Rails.cache → the
+  middleware `@app` chain cycles) and `_rebuild_copy` copied them, blew
+  `MAX_REBUILD_DEPTH` (13+) and aborted the whole rebuild.
+  `_rebuild_copy` now passes already-shareable subtrees through as SHARED
+  references (`Ractor.shareable?` cut) — build! runs as step 15 of
+  `make_app_shareable!`, after the app freeze, so those branches are frozen
+  shareable by then. Also: the best-effort proc/lock replacement inside
+  `rebuild_unfrozen_shareable` no longer voids the rebuild on FrozenError (a
+  frozen container may legitimately hold an already-shareable proc, e.g. the
+  Deprecation behaviors lambda); the final `make_shareable` is the authority.
+- **Digestor @@digest_mutex** (`patches/action_view.rb`,
+  `_install_digestor_patch`) — with `perform_caching` now visible
+  worker-side, the `cache` view helper takes the digest path and
+  `ActionView::Digestor.digest` reads the `@@digest_mutex` class variable —
+  a Ruby-level cvar read forbidden in non-main Ractors. Reimplemented with a
+  per-Ractor Mutex (lazily created in IES storage; each Ractor's digest_cache
+  is already ractor-local). Bare constants inside the string-eval'd body are
+  fully qualified (`::ActionView::TemplatePath`, `::ActionView::Digestor::Injected`)
+  — a singleton-class cref has no lexical nesting.
+- **DependencyTracker @trackers** (`patches/action_view.rb`,
+  `_install_dependency_tracker_patch`) — the digest tree reads the
+  `@trackers` module ivar (a Concurrent::Map; unshareable mutex inside) —
+  worker reads raise. The boot-only registry is snapshotted at install into
+  the shareable constant `ACTION_VIEW_DEPENDENCY_TRACKERS`;
+  `find_dependencies` reads the snapshot and
+  `register_tracker`/`remove_tracker` re-snapshot via
+  `_resnapshot_dependency_trackers!`.
+- **TimeZone offset constants** (`patches/active_support.rb`,
+  `_install_time_zone_offset_patch`) — `UTC_OFFSET_WITHOUT_COLON` is
+  `UTC_OFFSET_WITH_COLON.tr(":", "")` — a fresh unfrozen String (and the
+  colon variant is an unfrozen literal); worker reads raise
+  "can not access non-shareable objects in constant". Registered via
+  `shareable_constants` (frozen by the constant freezers), same mechanism as
+  the LogSubscriber color constants. Reached via
+  `TimeWithZone#formatted_offset(colon: false)` during fragment rendering.
+
 ## [0.6.1] — 2026-11-13
 
 ### Fixed — worker-Ractor request failures found by a full user-page sweep
