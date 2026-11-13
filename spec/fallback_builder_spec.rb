@@ -546,4 +546,120 @@ class FallbackBuilderSpec < Minitest::Spec
     assert_equal sc.call(orig), copy
     refute_same orig, copy
   end
+
+  # --- rebuild: default_proc carry + shareable-subtree cut ---
+  # Regression specs for the `config` class_attribute fix: workers used to
+  # resolve an EMPTY InheritableOptions for ActionController::Base.config
+  # because every shareability attempt failed. Two independent causes:
+  #   (1) InheritableOptions#initialize installs a default_proc whose self is
+  #       the options object itself (ordered_options.rb) — self-referential,
+  #       so make_shareable can NEVER pass; _rebuild_copy carried the proc
+  #       into the rebuilt copy and voided it.
+  #   (2) The config references already-frozen-shareable subtrees
+  #       (config[:cache_store] → Rails.cache → the app graph's @app chain);
+  #       _rebuild_copy copied them, blew MAX_REBUILD_DEPTH, and aborted.
+  require "active_support/ordered_options"
+
+  describe "rebuild_unfrozen_shareable" do
+    def build_inheritable(parent, own)
+      opts = ActiveSupport::InheritableOptions.new(parent)
+      own.each { |k, v| opts[k] = v }
+      opts
+    end
+
+    it "rebuilds an InheritableOptions with a self-capturing default_proc" do
+      root = ActiveSupport::OrderedOptions.new
+      root.inherited_flag = true
+      val = build_inheritable(root, {enable_x: false})
+      refute ::Ractor.shareable?(val), "precondition: self-capturing default_proc is unshareable"
+
+      rebuilt = RactorRailsShim::FallbackBuilder.rebuild_unfrozen_shareable(val)
+      refute_nil rebuilt, "the self-capturing default_proc must not void the rebuild"
+      assert ::Ractor.shareable?(rebuilt)
+      assert_equal false, rebuilt[:enable_x], "own keys survive"
+      assert_equal true, rebuilt[:inherited_flag], "parent keys survive (flattened chain)"
+      assert_nil rebuilt.default_proc, "the unshareable default_proc is not carried"
+    end
+
+    it "shadows parent keys with the copy's own entries" do
+      root = ActiveSupport::OrderedOptions.new
+      root.mode = :root
+      val = build_inheritable(root, {mode: :own})
+      rebuilt = RactorRailsShim::FallbackBuilder.rebuild_unfrozen_shareable(val)
+      assert_equal :own, rebuilt[:mode]
+    end
+
+    it "passes already-shareable subtrees through as shared references" do
+      shared = ::Ractor.make_shareable({deep: [1, 2]})
+      root = ActiveSupport::OrderedOptions.new
+      root.cache = shared
+      val = build_inheritable(root, {flag: true})
+
+      rebuilt = RactorRailsShim::FallbackBuilder.rebuild_unfrozen_shareable(val)
+      refute_nil rebuilt
+      assert_same shared, rebuilt[:cache], "shareable subtree must be shared, not copied"
+    end
+
+    it "rebuilds a config-shaped value: deep shareable branch + self-capturing proc + frozen array of shareable lambdas" do
+      # The real ActionController::Base.config shape: Rails.cache (shareable
+      # after the app freeze) + the Deprecation behaviors frozen Array whose
+      # lambda is itself shareable — the proc/lock replacement traversal
+      # FrozenErrors on that frozen container and must not void the rebuild.
+      shared_branch = ::Ractor.make_shareable({middleware: ["a", "b"]})
+      frozen_lambdas = [->(x) { x.to_s }].freeze
+      root = ActiveSupport::OrderedOptions.new
+      root.cache_store = shared_branch
+      val = build_inheritable(root, {behaviors: frozen_lambdas, flag: false})
+
+      rebuilt = RactorRailsShim::FallbackBuilder.rebuild_unfrozen_shareable(val)
+      refute_nil rebuilt, "frozen containers with shareable procs must not void the rebuild"
+      assert ::Ractor.shareable?(rebuilt)
+      assert_same shared_branch, rebuilt[:cache_store]
+      assert_equal false, rebuilt[:flag]
+    end
+  end
+
+  describe "carry_default_proc" do
+    it "carries a default_proc that has been made shareable" do
+      host = Class.new do
+        def self.fallback_proc
+          ->(_h, _k) { :fallback } # self is this anonymous class — a Module
+        end
+      end
+      holder = {}
+      holder.default_proc = host.fallback_proc
+      Ractor.make_shareable(holder) # freezes the proc; shareable? now true
+      proc = holder.default_proc
+      assert ::Ractor.shareable?(proc), "precondition: make_shareable'd proc is shareable"
+      val = {a: 1}
+      val.default_proc = proc
+      copy = {}
+      RactorRailsShim::FallbackBuilder.carry_default_proc(copy, val)
+      assert copy.default_proc, "shareable proc carried"
+    end
+
+    it "drops an unshareable default_proc on a plain hash" do
+      marker = Object.new
+      val = {a: 1}
+      val.default_proc = ->(_h, _k) { marker } # self is the spec instance
+      refute ::Ractor.shareable?(val.default_proc)
+      copy = {}
+      RactorRailsShim::FallbackBuilder.carry_default_proc(copy, val)
+      assert_nil copy.default_proc, "unshareable proc dropped"
+    end
+
+    it "flattens the parent chain for OrderedOptions copies with an unshareable proc" do
+      parent = ActiveSupport::OrderedOptions.new
+      parent.from_parent = 1
+      copy = ActiveSupport::OrderedOptions.new
+      copy.instance_variable_set(:@parent, parent)
+      # Realistic shape: the val's proc captures the options object itself
+      # (InheritableOptions#initialize's `super() { |h, k| @parent._get(k) }`).
+      val = ActiveSupport::OrderedOptions.new
+      val.default_proc = ->(_h, _k) { :never_shareable }
+      RactorRailsShim::FallbackBuilder.carry_default_proc(copy, val)
+      assert_nil copy.default_proc
+      assert_equal 1, copy[:from_parent], "parent chain flattened into the copy"
+    end
+  end
 end

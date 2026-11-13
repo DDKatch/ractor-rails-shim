@@ -87,6 +87,9 @@ class FrameworkPatchDispatchSpec < Minitest::Spec
     _install_action_view_select_type_patch
     _install_action_view_safe_join_patch
     _install_action_view_sanitize_patch
+    _install_digestor_patch
+    _install_dependency_tracker_patch
+    _install_time_zone_offset_patch
     _install_actionmailer_mailer_name_patch
     _install_loofah_patch
     _install_abstract_controller_patch
