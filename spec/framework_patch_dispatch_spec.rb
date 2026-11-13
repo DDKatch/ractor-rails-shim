@@ -23,6 +23,7 @@ class FrameworkPatchDispatchSpec < Minitest::Spec
   NON_DISPATCHED = %i[
     _install_callbacks_nil_safe_patch
     _install_notifications_notifier_patch
+    _install_ar_query_cache_patch
     _install_with_empty_template_cache_patch
   ].freeze
 
