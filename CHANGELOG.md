@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — worker-side subscriber logging (kino :ractor worker request logs)
+
+Worker `Started GET ...` lines worked but `Completed 200 OK`, AR SQL lines,
+`Processing by ...` and view/cache event lines silently vanished. Four stacked
+root causes, all verified live (kino `:ractor`, Rails 8.1.4.1, Ruby 4.0.7:
+worker now emits `Started` + `Processing by` + `Post Load` SQL +
+`Completed ... (ActiveRecord: 54.4ms (16 queries, 0 cached))` on stderr).
+
+- **base_logger** (`patches/base_logger.rb`, new) — the per-concern
+  `LogSubscriber` subclasses read `XxxBase.logger` / `ActiveStorage.logger`
+  instead of the patched base `ActiveSupport::LogSubscriber.logger`. In a
+  frozen `:ractor` graph those class_attribute / delegate / cattr readers
+  resolved to the frozen no-op BroadcastLogger or `nil` (measured worker-side:
+  `ActionController::Base.logger` → nil, the rest → no-op BroadcastLogger).
+  `_install_base_logger_patch` overrides each Base singleton reader/writer:
+  workers resolve the shim's live per-worker `Rails.logger` (BroadcastLogger →
+  `$stderr`, IES-cached), main keeps the original machinery called directly
+  (class_attribute namespaced reader, `config.logger` delegate, or `@@logger`
+  class variable — NOT `super`: the override replaces the original in the same
+  singleton class, so there is no super target). Per-target completion
+  tracking handles the dispatcher running both pre-boot and post-boot.
+  Spec: `spec/base_logger_patch_spec.rb`.
+- **notifications_notifier** (`patches/active_support.rb`) — the worker
+  `notifier` reader built a FRESH EMPTY `Fanout`: zero subscribers, so every
+  notification-driven line dispatched to nobody. The worker branch now replays
+  the boot-time subscribers from `NOTIFIER_SUBSCRIBER_SNAPSHOT` — a frozen
+  shareable `[pattern, monotonic, delegate_name, event_levels]` table captured
+  post-boot from the main notifier (class delegates rebuilt via `klass.new`,
+  module delegates like `ActiveRecord::RuntimeRegistry` used directly,
+  LogSubscriber level gating rebuilt as worker-local lambdas). Anonymous or
+  block delegates can't cross Ractors and are skipped (fail-safe, same as the
+  old empty-notifier behavior). The snapshot is (re)built at the end of
+  `Installer.dispatch_all_framework_patches` — the notifier patch itself is
+  NON_DISPATCHED (runs pre-boot from `execution_wrapper`, before any subscriber
+  attaches), so the dispatcher re-run is what makes the snapshot see the
+  post-`initialize!` subscriber set. `event_reporter` (Rails 8.1 structured
+  events) is routed through IES — `StructuredEventSubscriber#silenced?` reads
+  it on every dispatch and the module-ivar read crashed the whole instrument
+  call in workers; workers get a fresh empty reporter (structured events
+  silenced, plain logging unaffected).
+- **base_logger constants** — `ActiveSupport::LogSubscriber::MODES` /
+  `COLORS` / ANSI color strings, `ActionController::LogSubscriber::INTERNAL_PARAMS`
+  and `ActiveRecord::LogSubscriber::IGNORE_PAYLOAD_NAMES` are main-created
+  unfrozen constants; worker reads raised `Ractor::IsolationError`, which
+  `LogSubscriber#call` rescues into `Could not log ... event` — hiding the SQL
+  lines even after the replay fix. They are registered via
+  `shareable_constants` and frozen at prepare/make_app_shareable! time.
+
 ## [0.6.1] — 2026-11-13
 
 ### Fixed — worker-Ractor request failures found by a full user-page sweep
