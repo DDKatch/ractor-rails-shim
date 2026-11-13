@@ -196,7 +196,24 @@ module RactorRailsShim
     # `notifier` is read by `instrumenter` (per-request via Rails::Rack::Logger).
     # Moved here from execution_wrapper.rb (it patches ActiveSupport::
     # Notifications, not ExecutionWrapper).
+    # Patch ActiveSupport::Notifications.notifier for workers. Workers got a
+    # FRESH EMPTY Fanout — with NO subscribers attached — so every
+    # notification-driven log line (Completed 200, AR SQL, view/cache events)
+    # dispatched to nobody in workers while "Started GET" (Rails.logger
+    # direct) kept working. The worker branch now REPLAYS the main notifier's
+    # subscribers from a frozen shareable snapshot
+    # (NOTIFIER_SUBSCRIBER_SNAPSHOT: [pattern, monotonic, delegate_class_name]
+    # triples). Only class-reconstructable delegates are replayed — that
+    # covers every LogSubscriber attach (stateless instances, built fresh per
+    # worker); anonymous/block delegates can't cross Ractors and are skipped
+    # (same as the old empty-notifier behavior). Matcher exclusions
+    # (unsubscribe!) are not replayed — no boot-time path uses them.
+    #
+    # The snapshot is (re)built on EVERY dispatch of this patch (install
+    # pre-boot → empty; prepare_for_ractors!/make_app_shareable! post-boot →
+    # full), always in the main Ractor, always BEFORE the graph freeze.
     def _install_notifications_notifier_patch
+      _snapshot_notifier_subscribers! if Ractor.main?
       return if @notifications_notifier_patched
       @notifications_notifier_patched = true
       _register_patch :notifications_notifier, "8.1"
@@ -211,11 +228,139 @@ module RactorRailsShim
           return nil if RactorRailsShim.storage.key?(#{nkey_str})
           if Ractor.main? && instance_variable_defined?(:@notifier)
             @notifier
-          else
+          elsif Ractor.main?
             built = ActiveSupport::Notifications::Fanout.new
             RactorRailsShim.storage[#{nkey_str}] = built
             built
+          else
+            # Worker: fresh Fanout + replay of the boot-time subscribers.
+            built = ActiveSupport::Notifications::Fanout.new
+            snap = defined?(RactorRailsShim::NOTIFIER_SUBSCRIBER_SNAPSHOT) ? RactorRailsShim::NOTIFIER_SUBSCRIBER_SNAPSHOT : nil
+            if snap
+              snap.each do |pattern, monotonic, delegate_name, levels|
+                begin
+                  delegate_klass = Object.const_get(delegate_name)
+                  # Class delegates get a fresh instance (LogSubscriber-family);
+                  # MODULE-level delegates (e.g. ActiveRecord::RuntimeRegistry,
+                  # a monotonic sql.active_record subscriber with its state in
+                  # IsolatedExecutionState) are used directly — no .new.
+                  delegate = delegate_klass.is_a?(Class) ? delegate_klass.new : delegate_klass
+                  # Replay the LogSubscriber level gating: rebuild equivalent
+                  # lambdas LOCALLY (LEVEL_CHECKS Procs are main-created and
+                  # unreadable cross-Ractor). The check is inverted-silence:
+                  # silenced unless the logger is at that level.
+                  if levels && !levels.empty? && delegate.respond_to?(:event_levels=)
+                    delegate.event_levels = levels.each_with_object({}) { |(event, lvl), acc|
+                      acc[event] = ->(logger) { !logger.public_send(:"\#{lvl}?") }
+                    }
+                  end
+                  built.subscribe(pattern, delegate, monotonic: monotonic)
+                rescue StandardError
+                  nil # fail-safe: skip a non-reconstructable subscriber
+                end
+              end
+            end
+            RactorRailsShim.storage[#{nkey_str}] = built
+            built
           end
+        end
+      RUBY
+    end
+
+    # Capture the main notifier's subscribers as a frozen shareable snapshot
+    # of [pattern, monotonic, delegate_class_name, event_levels] rows. The
+    # 4th element replays the LogSubscriber level gating (event name =>
+    # :debug/:info/:error, derived by matching the subscriber instance's
+    # @event_levels check Procs against LogSubscriber::LEVEL_CHECKS by
+    # identity); nil for non-LogSubscriber delegates. Main-only.
+    def _snapshot_notifier_subscribers!
+      return unless defined?(::ActiveSupport::Notifications::Fanout)
+      notifier = ::ActiveSupport::Notifications.notifier
+      warn "RRS-SNAPSHOT-CALLED: notifier=#{notifier.class}" if ENV["RRS_DEBUG"]
+      subs = []
+      if (ss = notifier.instance_variable_get(:@string_subscribers))
+        ss.each_value { |list| subs.concat(list.to_a) }
+      end
+      if (os = notifier.instance_variable_get(:@other_subscribers))
+        subs.concat(os.to_a)
+      end
+      checks = (defined?(::ActiveSupport::LogSubscriber::LEVEL_CHECKS) &&
+        ::ActiveSupport::LogSubscriber::LEVEL_CHECKS) || {}
+      rows = []
+      subs.each do |sub|
+        begin
+          matcher = sub.pattern
+          raw = case matcher
+                when String then matcher
+                when ->(m) { m.respond_to?(:exclusions) } then matcher.pattern
+                else nil # AllMessages (nil pattern)
+                end
+          delegate = sub.respond_to?(:delegate) ? sub.delegate : nil
+          # Module-level delegates (e.g. ActiveRecord::RuntimeRegistry, a
+          # monotonic sql.active_record subscriber): capture the module's own
+          # name, not Module#class.name ("Module" would replay as an empty
+          # anonymous module). Instance delegates: the instance's class name.
+          klass_name = delegate.is_a?(Module) && !delegate.is_a?(Class) ? delegate.name : delegate.class.name
+          next if klass_name.nil?
+          monotonic = sub.instance_of?(::ActiveSupport::Notifications::Fanout::Subscribers::MonotonicTimed)
+          # LogSubscriber level gating: serialize as level symbols (the
+          # worker rebuilds equivalent lambdas locally — the LEVEL_CHECKS
+          # Procs themselves are main-created and unreadable cross-Ractor).
+          levels = nil
+          if delegate.instance_variable_defined?(:@event_levels)
+            el = delegate.instance_variable_get(:@event_levels)
+            if el.is_a?(Hash)
+              inv = {}
+              el.each { |event, check| (lvl = checks.key(check)) && (inv[event] = lvl) }
+              levels = inv.freeze
+            end
+          end
+          rows << [raw, monotonic, klass_name, levels].freeze
+        rescue StandardError
+          nil
+        end
+      end
+      snapshot = rows.freeze
+      Ractor.make_shareable(snapshot)
+      RactorRailsShim.send(:remove_const, :NOTIFIER_SUBSCRIBER_SNAPSHOT) if RactorRailsShim.const_defined?(:NOTIFIER_SUBSCRIBER_SNAPSHOT, false)
+      RactorRailsShim.const_set(:NOTIFIER_SUBSCRIBER_SNAPSHOT, snapshot)
+      snapshot
+    end
+
+    # Patch ActiveSupport.event_reporter (Rails 8.1 structured events) — a
+    # plain module-ivar attr_accessor. StructuredEventSubscriber#silenced?
+    # reads `ActiveSupport.event_reporter.subscribers.none?` on EVERY
+    # dispatch, and the module ivar read raises IsolationError in workers,
+    # crashing the whole instrument call. Workers get a fresh empty
+    # EventReporter (subscribers.none? -> true -> structured events silenced
+    # in workers; plain LogSubscriber logging is unaffected). Main reads the
+    # module ivar DIRECTLY — the override replaces the attr_accessor in the
+    # same singleton class, so there is no `super` target.
+    def _install_event_reporter_patch
+      return if @event_reporter_patched
+      @event_reporter_patched = true
+      _register_patch :event_reporter, "8.1"
+      return unless defined?(::ActiveSupport::EventReporter) && defined?(::ActiveSupport)
+      key = :ractor_rails_shim_event_reporter
+      key_str = key.inspect
+      ::ActiveSupport.singleton_class.module_eval <<-RUBY, __FILE__, __LINE__ + 1
+        def event_reporter
+          v = RactorRailsShim.storage[#{key_str}]
+          return v unless v.nil?
+          return nil if RactorRailsShim.storage.key?(#{key_str})
+          if Ractor.main?
+            instance_variable_defined?(:@event_reporter) ? @event_reporter : nil
+          else
+            built = ::ActiveSupport::EventReporter.new
+            RactorRailsShim.storage[#{key_str}] = built
+            built
+          end
+        end
+
+        def event_reporter=(val)
+          RactorRailsShim.storage[#{key_str}] = val
+          @event_reporter = val if Ractor.main?
+          val
         end
       RUBY
     end

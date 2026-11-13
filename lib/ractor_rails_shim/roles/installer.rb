@@ -84,6 +84,13 @@ module RactorRailsShim
         .select { |m| m.to_s.start_with?("_install_") && m.to_s.end_with?("_patch") }
         .reject { |m| m == :_install_all_framework_patches || NON_DISPATCHED_FRAMEWORK_PATCHES.include?(m) }
         .each { |m| RactorRailsShim.__send__(m) }
+      # The notifier patch is NON_DISPATCHED (it runs pre-boot from
+      # execution_wrapper, before any LogSubscriber is attached), so the
+      # worker Fanout replay would see an empty snapshot forever. Re-run its
+      # post-boot snapshot here — both prepare_for_ractors! and
+      # make_app_shareable! pass through this dispatcher AFTER initialize!,
+      # when the subscriber set is complete and BEFORE the graph freeze.
+      RactorRailsShim.__send__(:_snapshot_notifier_subscribers!) if RactorRailsShim.respond_to?(:_snapshot_notifier_subscribers!, true)
     end
   end
 end
