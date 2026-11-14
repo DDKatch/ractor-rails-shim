@@ -48,12 +48,12 @@ module RactorRailsShim
     # :delegate   -> config.logger / config.logger =
     # :class_var  -> @@logger class variable
     BASE_LOGGER_TARGETS = [
-      ["::ActiveRecord::Base",     :ractor_rails_shim_ar_base_logger, :class_attr],
-      ["::ActionView::Base",       :ractor_rails_shim_av_base_logger, :class_attr],
+      ["::ActiveRecord::Base", :ractor_rails_shim_ar_base_logger, :class_attr],
+      ["::ActionView::Base", :ractor_rails_shim_av_base_logger, :class_attr],
       ["::ActionController::Base", :ractor_rails_shim_ac_base_logger, :delegate],
-      ["::ActionMailer::Base",     :ractor_rails_shim_am_base_logger, :delegate],
-      ["::ActiveJob::Base",        :ractor_rails_shim_aj_base_logger, :class_var],
-      ["::ActiveStorage",          :ractor_rails_shim_as_module_logger, :class_var],
+      ["::ActionMailer::Base", :ractor_rails_shim_am_base_logger, :delegate],
+      ["::ActiveJob::Base", :ractor_rails_shim_aj_base_logger, :class_var],
+      ["::ActiveStorage", :ractor_rails_shim_as_module_logger, :class_var]
     ].freeze
 
     def _install_base_logger_patch
@@ -105,14 +105,14 @@ module RactorRailsShim
       main_reader =
         case strategy
         when :class_attr then "__class_attr_logger"
-        when :delegate   then "config.logger"
-        when :class_var  then '(class_variable_defined?("@@logger") ? class_variable_get("@@logger") : nil)'
+        when :delegate then "config.logger"
+        when :class_var then '(class_variable_defined?("@@logger") ? class_variable_get("@@logger") : nil)'
         end
       main_writer =
         case strategy
         when :class_attr then "self.__class_attr_logger = val"
-        when :delegate   then "config.logger = val"
-        when :class_var  then 'class_variable_set("@@logger", val)'
+        when :delegate then "config.logger = val"
+        when :class_var then 'class_variable_set("@@logger", val)'
         end
 
       klass.singleton_class.module_eval <<-RUBY, __FILE__, __LINE__ + 1
@@ -135,6 +135,39 @@ module RactorRailsShim
         def logger=(val)
           RactorRailsShim.storage[#{key_str}] = val
           #{main_writer} if Ractor.main?
+          val
+        end
+      RUBY
+
+      # The INSTANCE-level logger delegate (AbstractController::Logger does
+      # `delegate :logger, :logger=, to: :config` in its included block, so
+      # every controller/mailer instance has its own reader/writer) resolves
+      # config.logger DIRECTLY and bypasses the class-level override above.
+      # Worker-side that reader hits the config fallback's frozen tagged main
+      # logger — Rails 8.1's TaggedLogging::Formatter#tag_stack lazily sets
+      # @thread_key on the formatter, and on a formatter frozen before that
+      # first call the lazy assignment raises FrozenError (observed: POST with
+      # a bad CSRF token -> protect_from_forgery's logger.warn -> FrozenError
+      # -> 555). Route the instance reader through the same policy as the
+      # class-level patch: worker -> the live per-worker Rails.logger (same
+      # IES key, so both readers resolve the same instance), main -> the
+      # original config.logger machinery called DIRECTLY (no super — the
+      # delegate method it replaces lived in this same class).
+      return unless strategy == :delegate
+      klass.class_eval <<-RUBY, __FILE__, __LINE__ + 1
+        def logger
+          v = RactorRailsShim.storage[#{key_str}]
+          return v unless v.nil?
+          return nil if RactorRailsShim.storage.key?(#{key_str})
+          return config.logger if Ractor.main?
+          built = (defined?(::Rails) && ::Rails.respond_to?(:logger)) ? ::Rails.logger : nil
+          RactorRailsShim.storage[#{key_str}] = built if built
+          built
+        end
+
+        def logger=(val)
+          RactorRailsShim.storage[#{key_str}] = val
+          config.logger = val if Ractor.main?
           val
         end
       RUBY

@@ -17,11 +17,11 @@ require_relative "../lib/ractor_rails_shim/patches"
 
 # Worker-referenced sentinels must be SHAREABLE constants (workers can't read
 # non-shareable constants).
-RRS_SPEC_WORKER_LOGGER = "worker-logger-sentinel".freeze
-RRS_SPEC_WRITE_LOGGER = "written-logger-sentinel".freeze
+RRS_SPEC_WORKER_LOGGER = "worker-logger-sentinel"
+RRS_SPEC_WRITE_LOGGER = "written-logger-sentinel"
 
 class BaseLoggerPatchSpec < Minitest::Spec
-  MAIN_SENTINEL = "main-logger-sentinel".freeze
+  MAIN_SENTINEL = "main-logger-sentinel"
 
   def setup
     RactorRailsShim.instance_variable_set(:@base_logger_done, {})
@@ -59,6 +59,7 @@ class BaseLoggerPatchSpec < Minitest::Spec
       @class_attr_logger = MAIN_SENTINEL
       class << self
         private
+
         def __class_attr_logger
           @class_attr_logger
         end
@@ -84,9 +85,8 @@ class BaseLoggerPatchSpec < Minitest::Spec
       @config.logger = MAIN_SENTINEL
       class << self
         private
-        def config
-          @config
-        end
+
+        attr_reader :config
       end
     end
     sub = Class.new(base)
@@ -97,6 +97,33 @@ class BaseLoggerPatchSpec < Minitest::Spec
   def fake_class_var_root
     base = Class.new
     base.class_variable_set(:@@logger, MAIN_SENTINEL)
+    sub = Class.new(base)
+    wrap_root(base, sub)
+  end
+
+  # delegate-shaped stand-in WITH the instance-level delegate shape: the
+  # instance `config` reads the class's @config (AbstractController::Logger
+  # defines both class- and instance-level delegates in its included block).
+  # The instance `logger`/`logger=` themselves are NOT defined here — the
+  # patch under test adds them (it replaces the delegate-generated methods).
+  def fake_delegate_instance_root
+    base = Class.new do
+      @config = Class.new do
+        class << self
+          attr_accessor :logger
+        end
+      end
+      @config.logger = MAIN_SENTINEL
+      class << self
+        private
+
+        attr_reader :config
+      end
+
+      def config
+        self.class.instance_variable_get(:@config)
+      end
+    end
     sub = Class.new(base)
     wrap_root(base, sub)
   end
@@ -122,7 +149,7 @@ class BaseLoggerPatchSpec < Minitest::Spec
   def with_fake_target(root_name, builder, shareable: false)
     root = builder.call
     if shareable
-      target = root_name == :ActiveStorage ? root : root.const_get(:Base)
+      target = (root_name == :ActiveStorage) ? root : root.const_get(:Base)
       Ractor.make_shareable(target) rescue nil
       Ractor.make_shareable(root) rescue nil
     end
@@ -143,7 +170,7 @@ class BaseLoggerPatchSpec < Minitest::Spec
     @installed_rails = true
     rails = Module.new
     ::Object.const_set(:Rails, rails)
-    rails.singleton_class.module_eval <<~RUBY
+    rails.singleton_class.module_eval <<~RUBY, __FILE__, __LINE__ + 1
       def logger
         ::RRS_SPEC_WORKER_LOGGER
       end
@@ -243,6 +270,35 @@ class BaseLoggerPatchSpec < Minitest::Spec
     with_fake_target(:ActionController, method(:fake_delegate_root), shareable: true) do |base, _sub|
       with_fake_rails do
         read_src = Ractor.make_shareable("::ActionController::Base.logger")
+        assert_equal RRS_SPEC_WORKER_LOGGER, Ractor.new(read_src) { |src| eval(src) }.value
+      end
+    end
+  end
+
+  # --- instance-level delegate (AbstractController::Logger included block) --
+  # The instance reader/writer bypass the class-level override (they call
+  # config.logger directly), so worker-side config reads used to hit the
+  # frozen tagged main logger and TaggedLogging::Formatter#tag_stack's lazy
+  # @thread_key assignment raised FrozenError.
+
+  def test_delegate_instance_main_read_keeps_config_logger
+    with_fake_target(:ActionController, method(:fake_delegate_instance_root)) do |base, _sub|
+      assert_equal MAIN_SENTINEL, base.new.logger
+    end
+  end
+
+  def test_delegate_instance_main_write_goes_to_config
+    with_fake_target(:ActionController, method(:fake_delegate_instance_root)) do |base, _sub|
+      base.new.logger = RRS_SPEC_WRITE_LOGGER
+      assert_equal RRS_SPEC_WRITE_LOGGER, base.instance_variable_get(:@config).logger
+      assert_equal RRS_SPEC_WRITE_LOGGER, base.new.logger
+    end
+  end
+
+  def test_delegate_instance_worker_read_resolves_rails_logger
+    with_fake_target(:ActionController, method(:fake_delegate_instance_root), shareable: true) do |base, _sub|
+      with_fake_rails do
+        read_src = Ractor.make_shareable("::ActionController::Base.new.logger")
         assert_equal RRS_SPEC_WORKER_LOGGER, Ractor.new(read_src) { |src| eval(src) }.value
       end
     end

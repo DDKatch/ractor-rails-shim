@@ -537,7 +537,18 @@ module RactorRailsShim
         parent = parent.instance_variable_defined?(:@parent) ? parent.instance_variable_get(:@parent) : nil
       end
       chain.reverse_each do |ancestor|
-        ancestor.each { |k, v| copy[k] = v }
+        ancestor.each do |k, v|
+          # Skip logger entries — the same rule the class_attr loop below
+          # applies (`kkey.to_s.include?("logger")`). The app config's
+          # :logger value is the tagged main-process logger (intrinsically
+          # unshareable, IO + Mutex + a TaggedLogging formatter whose
+          # @thread_key is lazily set worker-side — logging on the frozen
+          # copy raises FrozenError). Workers route logger reads through the
+          # patched readers to the live per-worker Rails.logger; carrying
+          # the frozen logger into the worker-visible config is dead weight
+          # at best and a crash path for raw OrderedOptions reads.
+          copy[k] = v unless k.to_s.include?("logger")
+        end
       end
     end
 
