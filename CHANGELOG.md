@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — controller/mailer instance `logger` (config delegate) crashed worker warns
+
+`AbstractController::Logger` defines BOTH a class- and an instance-level
+`delegate :logger, :logger=, to: :config` in its `included` block. The
+class-level reader was already patched (`base_logger`), but every controller
+and mailer INSTANCE resolved `config.logger` directly — and in a frozen
+:ractor graph that resolves to the frozen tagged main-process logger carried
+by the config fallback. Rails 8.1's `TaggedLogging::Formatter#tag_stack`
+lazily sets `@thread_key` on first use; on a formatter frozen before that
+first call the lazy assignment raises `FrozenError` — observed as: POST with
+a bad CSRF token → `protect_from_forgery`'s `logger.warn` → FrozenError →
+555, where stock Rails rejects with 422. (A boot whose debug-level logging
+warms `@thread_key` before the freeze — e.g. the kino — happened to survive,
+which is why the bench passed while the suite failed.)
+
+Fix: for `:delegate` targets (ActionController::Base, ActionMailer::Base)
+the instance reader/writer are overridden with the same policy as the
+class-level patch — worker → the live per-worker Rails.logger (same IES
+key), main → the original `config.logger` machinery called directly. Also:
+`FallbackBuilder.flatten_options_parent_chain` now skips `:logger` keys
+(the frozen tagged logger is dead weight in the worker-visible config —
+logger reads route through the patched readers). Spec: 3 new
+instance-delegate cases in `base_logger_patch_spec`.
+
+### Fixed — text helpers crashed on ERB::Util's HTML-escape constants in workers
+
+`truncate`/`pluralize`/`excerpt` worked in worker Ractors but `highlight`
+raised `Ractor::IsolationError: can not access non-shareable objects in
+constant ERB::Util::HTML_ESCAPE by non-main Ractor` — the constant is an
+UNFROZEN Hash literal (activesupport `core_ext/erb/util.rb` never freezes
+it) and was never registered for the shareable-constants freeze. New patch
+`_install_erb_util_html_escape_patch` (installed on
+`ActiveSupport.on_load(:action_view)`, registered `:erb_util_html_escape`)
+registers `ERB::Util::HTML_ESCAPE` + `ERB::Util::HTML_ESCAPE_ONCE_REGEXP`;
+after the freeze every Ractor reads the same frozen objects and main keeps
+using them verbatim (escapes never mutate the tables). Specs:
+`erb_util_html_escape_patch_spec` (registration, idempotency, worker-side
+`html_escape_once` round-trip).
+
 ### Fixed — worker Ractors skipped ActiveRecord's per-request query cache
 
 The nil-safe `run_callbacks` patch skips every `ActiveSupport::Executor`
