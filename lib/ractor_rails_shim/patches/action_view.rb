@@ -706,6 +706,31 @@ module RactorRailsShim
       RUBY
     end
 
+    # Patch ERB::Util's HTML-escape tables for worker Ractors. Text helpers
+    # (truncate/pluralize/highlight/excerpt) and safe_join escape through
+    # `ERB::Util.unwrapped_html_escape` / `html_escape_once`, which read the
+    # module constants `HTML_ESCAPE` (a plain, unfrozen Hash literal —
+    # activesupport core_ext/erb/util.rb never freezes it) and
+    # `HTML_ESCAPE_ONCE_REGEXP`. A worker reading an unfrozen main-created
+    # constant raises Ractor::IsolationError ("can not access non-shareable
+    # objects in constant ERB::Util::HTML_ESCAPE by non-main Ractor") —
+    # observed with highlight() in a worker (row 100: truncate/pluralize/
+    # excerpt worked; highlight aborted). Register both constants for the
+    # standard shareable-constants freeze: after prepare_for_ractors!/
+    # make_app_shareable! they are frozen + Ractor.make_shareable, so every
+    # Ractor reads the same objects. Main keeps using the SAME frozen objects
+    # (escapes never mutate the tables), so main-mode behaviour is identical.
+    def _install_erb_util_html_escape_patch
+      return if @erb_util_html_escape_patched
+      @erb_util_html_escape_patched = true
+      _register_patch :erb_util_html_escape, "8.1"
+      return unless defined?(::ERB::Util)
+      %w[
+        ERB::Util::HTML_ESCAPE
+        ERB::Util::HTML_ESCAPE_ONCE_REGEXP
+      ].each { |path| RactorRailsShim.shareable_constants << path }
+    end
+
     # Patch ActionView::Helpers::OutputSafetyHelper#safe_join. Its default
     # separator parameter is `sep = $,` — a reference to the `$` global, which a
     # worker Ractor cannot read (Ractor::IsolationError: can not access global

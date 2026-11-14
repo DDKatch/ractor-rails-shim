@@ -95,6 +95,7 @@ module RactorRailsShim
           RactorRailsShim._install_with_empty_template_cache_patch
           RactorRailsShim._install_action_view_sanitize_patch
           RactorRailsShim._install_loofah_patch
+          RactorRailsShim._install_erb_util_html_escape_patch
         end
       end
     end
